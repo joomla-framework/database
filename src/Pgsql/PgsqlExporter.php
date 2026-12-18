@@ -19,6 +19,14 @@ use Joomla\Database\DatabaseExporter;
 class PgsqlExporter extends DatabaseExporter
 {
     /**
+     * The name of the root element of the XML document.
+     *
+     * @var    string
+     * @since  __DEPLOY_VERSION__
+     */
+    protected $xmlRootElement = 'postgresqldump';
+
+    /**
      * The database connector to use for exporting structure and/or data.
      *
      * @var    PgsqlDriver

@@ -15,6 +15,7 @@ use Joomla\Console\Command\AbstractCommand;
 use Joomla\Database\DatabaseDriver;
 use Joomla\Database\Exception\UnsupportedAdapterException;
 use Joomla\Filesystem\File;
+use Joomla\Filesystem\Folder;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
@@ -125,15 +126,34 @@ class ExportCommand extends AbstractCommand
 
                 $symfonyStyle->text(sprintf('Processing the %s table', $table));
 
-                $data = (string) $exporter->from($table)->withData(true);
-
                 if (file_exists($filename)) {
                     File::delete($filename);
+                } elseif (!is_dir($folderPath)) {
+                    Folder::create($folderPath);
                 }
 
-                File::write($filename, $data);
+                // Write the export row by row, so that the size of a table does not decide how much memory is needed
+                $stream = fopen($filename, 'wb');
 
-                $zipFilesArray[] = ['name' => $table . '.xml', 'data' => $data];
+                if ($stream === false) {
+                    $symfonyStyle->error(sprintf('The file %s could not be opened for writing.', $filename));
+
+                    return 1;
+                }
+
+                try {
+                    $exporter->from($table)->withData(true)->writeTo($stream);
+                } catch (\Exception $e) {
+                    fclose($stream);
+                    File::delete($filename);
+
+                    $symfonyStyle->error(sprintf('The %s table could not be exported: %s', $table, $e->getMessage()));
+
+                    return 1;
+                }
+
+                fclose($stream);
+
                 $filenames[] = $filename;
 
                 $symfonyStyle->text(sprintf('Exported data for %s in %d seconds', $table, round(microtime(true) - $taskTime, 3)));
@@ -145,7 +165,14 @@ class ExportCommand extends AbstractCommand
             $zipArchive = (new Archive())->getAdapter('zip');
 
             $zipFile = $folderPath . '/data_exported_' . date("Y-m-d\TH-i-s") . '.zip';
+
+            // The ZIP adapter needs the content of all files at once
+            foreach ($filenames as $fname) {
+                $zipFilesArray[] = ['name' => basename($fname), 'data' => file_get_contents($fname)];
+            }
+
             $zipArchive->create($zipFile, $zipFilesArray);
+
             foreach ($filenames as $fname) {
                 File::delete($fname);
             }

@@ -57,6 +57,18 @@ abstract class DatabaseExporter
     protected $options;
 
     /**
+     * The name of the root element of the XML document.
+     *
+     * An exporter which sets it can write the export row by row with writeTo(). The document then has to have the
+     * layout the exporters of this package use: the root element, one database element, the lines of
+     * buildXmlStructure() and the lines of the data. Without it writeTo() writes the result of buildXml().
+     *
+     * @var    string|null
+     * @since  __DEPLOY_VERSION__
+     */
+    protected $xmlRootElement;
+
+    /**
      * Constructor.
      *
      * Sets up the default options for the exporter.
@@ -265,8 +277,22 @@ abstract class DatabaseExporter
      */
     protected function buildXmlData()
     {
-        $buffer = [];
+        return iterator_to_array($this->generateXmlData(false), false);
+    }
 
+    /**
+     * Generates the lines of the XML data to export, one table row at a time.
+     *
+     * @param   boolean  $iterate  True to fetch the rows one by one through the iterator of the database driver, if
+     *                             it has one, instead of loading all rows of a table into an array first.
+     *
+     * @return  \Generator<int, string>  The XML lines
+     *
+     * @since   __DEPLOY_VERSION__
+     * @throws  \Exception if an error occurs.
+     */
+    protected function generateXmlData(bool $iterate = true): \Generator
+    {
         foreach ($this->from as $table) {
             // Replace the magic prefix if found.
             $table = $this->getGenericTableName($table);
@@ -288,37 +314,144 @@ abstract class DatabaseExporter
                     ->from($this->db->quoteName($table))
             );
 
-            $rows = $this->db->loadObjectList();
-
-            if (!count($rows)) {
-                continue;
+            if ($iterate && $this->db instanceof DatabaseDriver) {
+                $rows = $this->db->getIterator();
+            } else {
+                $rows = $this->db->loadObjectList();
             }
 
-            $buffer[] = '  <table_data name="' . $table . '">';
+            $hasRows = false;
 
             foreach ($rows as $row) {
-                $buffer[] = '   <row>';
+                // A table without rows gets no table_data element
+                if (!$hasRows) {
+                    $hasRows = true;
+
+                    yield '  <table_data name="' . $table . '">';
+                }
+
+                yield '   <row>';
 
                 foreach ($row as $key => $value) {
                     if (!in_array($key, $colblob)) {
                         if (is_null($value)) {
-                            $buffer[] = '    <field name="' . $key . '" value_is_null="1"></field>';
+                            yield '    <field name="' . $key . '" value_is_null="1"></field>';
                         } else {
-                            $buffer[] = '    <field name="' . $key . '">' . htmlspecialchars($value, ENT_COMPAT, 'UTF-8') . '</field>';
+                            yield '    <field name="' . $key . '">' . htmlspecialchars($value, ENT_COMPAT, 'UTF-8') . '</field>';
                         }
                     } elseif (is_null($value)) {
-                        $buffer[] = '    <field name="' . $key . '" value_is_null="1"></field>';
+                        yield '    <field name="' . $key . '" value_is_null="1"></field>';
                     } else {
-                        $buffer[] = '    <field name="' . $key . '" encoding="base64">' . base64_encode($value) . '</field>';
+                        yield '    <field name="' . $key . '" encoding="base64">' . base64_encode($value) . '</field>';
                     }
                 }
 
-                $buffer[] = '   </row>';
+                yield '   </row>';
             }
 
-            $buffer[] = '  </table_data>';
+            // Release the result set of this table before the next one is read
+            unset($rows);
+
+            if ($hasRows) {
+                yield '  </table_data>';
+            }
+        }
+    }
+
+    /**
+     * Generates the lines of the XML document to export.
+     *
+     * @return  \Generator<int, string>  The XML lines
+     *
+     * @since   __DEPLOY_VERSION__
+     * @throws  \Exception if an error occurs.
+     */
+    private function generateXml(): \Generator
+    {
+        yield '<?xml version="1.0"?>';
+        yield '<' . $this->xmlRootElement . ' xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">';
+        yield ' <database name="">';
+
+        if ($this->options->withStructure) {
+            yield from $this->buildXmlStructure();
         }
 
-        return $buffer;
+        if ($this->options->withData) {
+            yield from $this->generateXmlData();
+        }
+
+        yield ' </database>';
+        yield '</' . $this->xmlRootElement . '>';
+    }
+
+    /**
+     * Writes the export to a stream.
+     *
+     * In contrast to casting the exporter to a string, the document is not built in memory first. The data is read
+     * and written row by row, so that the memory needed does not grow with the number of rows that are exported.
+     *
+     * @param   resource  $stream  A writable stream, for example from fopen()
+     *
+     * @return  void
+     *
+     * @since   __DEPLOY_VERSION__
+     * @throws  \InvalidArgumentException if no stream is given.
+     * @throws  \Exception if the exporter is not set up or an error occurs. No exception is swallowed here.
+     */
+    public function writeTo($stream): void
+    {
+        if (!\is_resource($stream) || get_resource_type($stream) !== 'stream') {
+            throw new \InvalidArgumentException('The exporter requires a stream resource to write to');
+        }
+
+        // Check everything is ok to run first.
+        $this->check();
+
+        // An exporter which does not name its root element builds the document itself, in memory
+        if ($this->xmlRootElement === null) {
+            $this->writeChunk($stream, $this->buildXml());
+
+            return;
+        }
+
+        $chunk = '';
+        $first = true;
+
+        foreach ($this->generateXml() as $line) {
+            $chunk .= ($first ? '' : "\n") . $line;
+            $first = false;
+
+            if (\strlen($chunk) >= 65536) {
+                $this->writeChunk($stream, $chunk);
+
+                $chunk = '';
+            }
+        }
+
+        $this->writeChunk($stream, $chunk);
+    }
+
+    /**
+     * Writes a string to a stream completely.
+     *
+     * @param   resource  $stream  The stream to write to
+     * @param   string    $data    The string to write
+     *
+     * @return  void
+     *
+     * @since   __DEPLOY_VERSION__
+     * @throws  \RuntimeException if the stream does not accept the data.
+     */
+    private function writeChunk($stream, string $data): void
+    {
+        while ($data !== '') {
+            $written = fwrite($stream, $data);
+
+            if ($written === false || $written === 0) {
+                throw new \RuntimeException('The export could not be written to the stream');
+            }
+
+            $data = substr($data, $written);
+        }
     }
 }

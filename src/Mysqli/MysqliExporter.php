@@ -19,6 +19,14 @@ use Joomla\Database\DatabaseExporter;
 class MysqliExporter extends DatabaseExporter
 {
     /**
+     * The name of the root element of the XML document.
+     *
+     * @var    string
+     * @since  __DEPLOY_VERSION__
+     */
+    protected $xmlRootElement = 'mysqldump';
+
+    /**
      * Builds the XML data for the tables to export.
      *
      * @return  string  An XML string

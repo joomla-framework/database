@@ -135,6 +135,88 @@ class ExportCommandTest extends TestCase
         $this->assertStringContainsString('Export completed in', $screenOutput);
     }
 
+    public function testTheExportIsWrittenThroughAStream()
+    {
+        $db       = $this->createStub(DatabaseDriver::class);
+        $exporter = $this->createMock(DatabaseExporter::class);
+
+        $exporter->method('withStructure')
+            ->willReturnSelf();
+        $exporter->method('withData')
+            ->willReturnSelf();
+        $exporter->method('from')
+            ->willReturnSelf();
+        $exporter->expects($this->once())
+            ->method('writeTo')
+            ->willReturnCallback(
+                static function ($stream): void {
+                    fwrite($stream, '<mysqldump />');
+                }
+            );
+        $exporter->expects($this->never())
+            ->method('__toString');
+
+        $db->method('getExporter')
+            ->willReturn($exporter);
+        $db->method('getTableList')
+            ->willReturn(['dbtest']);
+        $db->method('getPrefix')
+            ->willReturn('');
+
+        $input  = new ArrayInput(
+            [
+                'command'  => 'database:export',
+                '--folder' => $this->testPath,
+            ]
+        );
+        $output = new BufferedOutput();
+
+        $command = new ExportCommand($db);
+        $command->setApplication(new Application($input, $output));
+
+        $this->assertSame(0, $command->execute($input, $output));
+        $this->assertSame('<mysqldump />', file_get_contents($this->testPath . '/dbtest.xml'));
+    }
+
+    public function testTheCommandFailsIfATableCannotBeExported()
+    {
+        $db       = $this->createStub(DatabaseDriver::class);
+        $exporter = $this->createStub(DatabaseExporter::class);
+
+        $exporter->method('withStructure')
+            ->willReturnSelf();
+        $exporter->method('withData')
+            ->willReturnSelf();
+        $exporter->method('from')
+            ->willReturnSelf();
+        $exporter->method('writeTo')
+            ->willThrowException(new \RuntimeException('The query failed'));
+
+        $db->method('getExporter')
+            ->willReturn($exporter);
+        $db->method('getTableList')
+            ->willReturn(['dbtest']);
+        $db->method('getPrefix')
+            ->willReturn('');
+
+        $input  = new ArrayInput(
+            [
+                'command'  => 'database:export',
+                '--folder' => $this->testPath,
+            ]
+        );
+        $output = new BufferedOutput();
+
+        $command = new ExportCommand($db);
+        $command->setApplication(new Application($input, $output));
+
+        $this->assertSame(1, $command->execute($input, $output));
+        $this->assertFileDoesNotExist($this->testPath . '/dbtest.xml', 'No incomplete file is left behind');
+
+        $screenOutput = $output->fetch();
+        $this->assertStringContainsString('The dbtest table could not be exported: The query failed', $screenOutput);
+    }
+
     public function testTheDatabaseIsExportedWithAllTablesInZipFormat()
     {
         $db       = $this->createMock(DatabaseDriver::class);
