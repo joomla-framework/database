@@ -238,6 +238,82 @@ XML
     }
 
     /**
+     * @param   boolean  $withStructure  True to export the structure, false to not.
+     * @param   boolean  $withData       True to export the data, false to not.
+     * @param   string   $expectedXml    Expected XML string.
+     */
+    #[DataProvider('dataCastingToString')]
+    #[TestDox('The exporter writes the same document to a stream, reading the rows through the iterator')]
+    public function testWritingToAStream(bool $withStructure, bool $withData, string $expectedXml)
+    {
+        $rows = [
+            (object) [
+                'id'    => 1,
+                'title' => 'Row 1',
+            ],
+            (object) [
+                'id'    => 2,
+                'title' => 'Row 2',
+            ],
+        ];
+
+        // The stream is filled from the iterator, the string from the list of all rows
+        $this->db->method('getIterator')
+            ->willReturnCallback(
+                static function () use ($rows) {
+                    return new \ArrayIterator($rows);
+                }
+            );
+        $this->db->method('loadObjectList')
+            ->willReturn($rows);
+
+        $exporter = new MysqlExporter();
+
+        $exporter->setDbo($this->db)
+            ->from('jos_test')
+            ->withStructure($withStructure)
+            ->withData($withData);
+
+        $stream = fopen('php://memory', 'w+b');
+
+        $exporter->writeTo($stream);
+
+        rewind($stream);
+        $written = stream_get_contents($stream);
+        fclose($stream);
+
+        $this->assertXmlStringEqualsXmlString($expectedXml, $written);
+        $this->assertSame((string) $exporter, $written, 'The stream holds the same document as the string');
+    }
+
+    #[TestDox('A table without rows gets no table_data element in the stream')]
+    public function testWritingATableWithoutRowsToAStream()
+    {
+        $this->db->method('getIterator')
+            ->willReturn(new \ArrayIterator([]));
+        $this->db->method('loadObjectList')
+            ->willReturn([]);
+
+        $exporter = new MysqlExporter();
+
+        $exporter->setDbo($this->db)
+            ->from('jos_test')
+            ->withStructure(false)
+            ->withData(true);
+
+        $stream = fopen('php://memory', 'w+b');
+
+        $exporter->writeTo($stream);
+
+        rewind($stream);
+        $written = stream_get_contents($stream);
+        fclose($stream);
+
+        $this->assertStringNotContainsString('table_data', $written);
+        $this->assertSame((string) $exporter, $written);
+    }
+
+    /**
      * Data provider for check test cases
      *
      * @return  array

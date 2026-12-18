@@ -7,7 +7,9 @@
 
 namespace Joomla\Database\Tests;
 
+use Joomla\Database\DatabaseDriver;
 use Joomla\Database\DatabaseInterface;
+use Joomla\Database\QueryInterface;
 use Joomla\Database\Tests\Stubs\TestDatabaseExporter;
 use Joomla\Test\TestHelper;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -128,5 +130,141 @@ class DatabaseExporterTest extends TestCase
         $options = TestHelper::getValue($this->exporter, 'options');
 
         $this->assertTrue($options->withData);
+    }
+
+    #[TestDox('An exporter which does not name its root element writes the document it builds to the stream')]
+    public function testWriteToWithoutRootElement()
+    {
+        $exporter = new class () extends TestDatabaseExporter {
+            protected function buildXml()
+            {
+                return '<custom><database /></custom>';
+            }
+        };
+
+        $stream = fopen('php://memory', 'w+b');
+
+        $exporter->writeTo($stream);
+
+        rewind($stream);
+
+        $this->assertSame('<custom><database /></custom>', stream_get_contents($stream));
+
+        fclose($stream);
+    }
+
+    #[TestDox('Rows are written to the stream in several chunks and without loading all rows first')]
+    public function testWriteToManyRows()
+    {
+        $query = $this->createStub(QueryInterface::class);
+
+        $query->method('select')
+            ->willReturnSelf();
+        $query->method('from')
+            ->willReturnSelf();
+
+        $db = $this->createMock(DatabaseDriver::class);
+
+        $db->method('getPrefix')
+            ->willReturn('jos_');
+        $db->method('quoteName')
+            ->willReturnArgument(0);
+        $db->method('createQuery')
+            ->willReturn($query);
+        $db->method('getTableColumns')
+            ->willReturn(['id' => (object) ['Field' => 'id', 'Type' => 'int(11)'], 'title' => (object) ['Field' => 'title', 'Type' => 'text']]);
+        $db->expects($this->once())
+            ->method('getIterator')
+            ->willReturnCallback(
+                static function (): \Generator {
+                    for ($i = 1; $i <= 5000; $i++) {
+                        yield (object) ['id' => $i, 'title' => 'Row <' . $i . '>'];
+                    }
+                }
+            );
+        $db->expects($this->never())
+            ->method('loadObjectList');
+
+        $exporter = new class () extends TestDatabaseExporter {
+            protected $xmlRootElement = 'testdump';
+
+            protected function buildXmlStructure()
+            {
+                return [];
+            }
+        };
+
+        $exporter->setDbo($db)
+            ->from('jos_test')
+            ->withStructure(false)
+            ->withData(true);
+
+        // Count how often the stream is written to
+        $filter = new class () extends \php_user_filter {
+            public static $calls = 0;
+
+            public function filter($in, $out, &$consumed, bool $closing): int
+            {
+                while ($bucket = stream_bucket_make_writeable($in)) {
+                    self::$calls++;
+                    $consumed += $bucket->datalen;
+                    stream_bucket_append($out, $bucket);
+                }
+
+                return \PSFS_PASS_ON;
+            }
+        };
+
+        stream_filter_register('joomla.test.count', \get_class($filter));
+
+        $stream = fopen('php://memory', 'w+b');
+        $handle = stream_filter_append($stream, 'joomla.test.count', \STREAM_FILTER_WRITE);
+
+        $exporter->writeTo($stream);
+
+        stream_filter_remove($handle);
+        rewind($stream);
+        $written = stream_get_contents($stream);
+        fclose($stream);
+
+        $xml = simplexml_load_string($written);
+
+        $this->assertNotFalse($xml, 'The export must be well-formed XML');
+        $this->assertSame('testdump', $xml->getName());
+        $this->assertSame('#__test', (string) $xml->database->table_data['name']);
+        $this->assertCount(5000, $xml->database->table_data->row);
+        $this->assertSame('Row <5000>', (string) $xml->database->table_data->row[4999]->field[1]);
+        $this->assertGreaterThan(1, $filter::$calls, 'The document is written in more than one chunk');
+    }
+
+    #[TestDox('Writing to something which is not a stream is rejected')]
+    public function testWriteToRejectsOtherValues()
+    {
+        $this->expectException(\InvalidArgumentException::class);
+
+        $this->exporter->writeTo('export.xml');
+    }
+
+    #[TestDox('An error of the exporter is not swallowed when writing to a stream')]
+    public function testWriteToReportsErrors()
+    {
+        $exporter = new class () extends TestDatabaseExporter {
+            public function check()
+            {
+                throw new \RuntimeException('Database connector not specified.');
+            }
+        };
+
+        $stream = fopen('php://memory', 'w+b');
+
+        try {
+            $exporter->writeTo($stream);
+
+            $this->fail('The exception of check() was swallowed');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('Database connector not specified.', $e->getMessage());
+        } finally {
+            fclose($stream);
+        }
     }
 }
